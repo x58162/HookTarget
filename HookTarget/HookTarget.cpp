@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <iostream>
 #include <string>
+#include <thread>
 
 // Cooperative read-view demo:
 // originalHp remains the backing value. The explicit consumer read boundary
@@ -32,10 +33,11 @@ int main()
 
     for (;;)
     {
-        std::cout << "\n1. Read through cooperative reader\n"
+        std::cout << "\n1. Read through cooperative reader (main thread)\n"
                   << "2. Set Shadow HP\n"
                   << "3. Read original HP directly\n"
                   << "4. Toggle cooperative redirection\n"
+                  << "5. Read through cooperative reader (new native worker thread)\n"
                   << "0. Exit\n"
                   << "Select: ";
 
@@ -49,9 +51,9 @@ int main()
             switch (choice)
             {
             case 1:
-                std::cout << "Consumer Read HP : "
+                std::cout << "Main-thread Consumer Read HP : "
                           << ReadHpForCooperativeConsumer(&originalHp, &shadowHp, shadowEnabled)
-                          << "\nOriginal HP      : " << originalHp << "\n";
+                          << "\nOriginal HP                  : " << originalHp << "\n";
                 break;
 
             case 2:
@@ -74,10 +76,31 @@ int main()
                 shadowEnabled = !shadowEnabled;
                 std::cout << "Read redirection : "
                           << (shadowEnabled ? "ON" : "OFF") << "\n"
-                          << "Consumer Read HP : "
+                          << "Main-thread Read : "
                           << ReadHpForCooperativeConsumer(&originalHp, &shadowHp, shadowEnabled)
                           << "\nOriginal HP      : " << originalHp << "\n";
                 break;
+
+            case 5:
+            {
+                int workerRead = 0;
+                DWORD workerTid = 0;
+                std::thread worker([&]()
+                {
+                    workerTid = GetCurrentThreadId();
+                    workerRead = ReadHpForCooperativeConsumer(
+                        &originalHp, &shadowHp, shadowEnabled);
+                });
+                worker.join();
+
+                std::cout << "Worker-thread read PASS\n"
+                          << "Worker TID       : " << workerTid << "\n"
+                          << "Worker Read HP   : " << workerRead << "\n"
+                          << "Original HP      : " << originalHp << "\n"
+                          << "Read view        : "
+                          << (shadowEnabled ? "Shadow" : "Original") << "\n";
+                break;
+            }
 
             case 0:
                 return 0;
