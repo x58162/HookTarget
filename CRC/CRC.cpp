@@ -4,6 +4,7 @@
 #include <mutex>
 #include <thread>
 #include <atomic>
+#include <string>
 
 namespace
 {
@@ -36,11 +37,13 @@ namespace
     {
         while (g_running.load())
         {
-            const LONG hp = InterlockedCompareExchange(&g_hp, 0, 0);
-            const std::uint32_t actual = Crc32(&hp, sizeof(hp));
+            LONG hp = 0;
             bool mismatch = false;
+            std::uint32_t actual = 0;
             {
                 std::lock_guard<std::mutex> lock(g_crcMutex);
+                hp = InterlockedCompareExchange(&g_hp, 0, 0);
+                actual = Crc32(&hp, sizeof(hp));
                 mismatch = actual != g_expectedCrc;
             }
             if (mismatch && !g_detected.exchange(true))
