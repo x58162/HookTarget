@@ -80,10 +80,11 @@ int main()
         if (!std::getline(std::cin, line))
             break;
 
-        InterlockedExchangeAdd(&g_hp, -10);
-        const LONG hp = InterlockedCompareExchange(&g_hp, 0, 0);
+        LONG hp = 0;
         {
             std::lock_guard<std::mutex> lock(g_crcMutex);
+            InterlockedExchangeAdd(&g_hp, -10);
+            hp = InterlockedCompareExchange(&g_hp, 0, 0);
             g_expectedCrc = Crc32(&hp, sizeof(hp));
         }
         std::cout << "[APP UPDATE] HP=" << hp << " CRC baseline refreshed.\n";
