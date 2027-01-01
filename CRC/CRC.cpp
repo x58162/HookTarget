@@ -79,6 +79,8 @@ int main()
     {
         if (!std::getline(std::cin, line))
             break;
+        if (g_detected.load())
+            break;
 
         LONG hp = 0;
         {
