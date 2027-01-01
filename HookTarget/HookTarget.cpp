@@ -1,244 +1,195 @@
 #include <Windows.h>
+#include <TlHelp32.h>
 #include <cstdint>
 #include <iostream>
-#include <mutex>
+#include <iomanip>
 #include <string>
-#include <thread>
+#include <cstring>
+#include <vector>
+#include <limits>
 
 namespace
 {
-    volatile int g_originalHp = 100;
-    volatile int g_shadowHp = 999;
-    bool g_shadowEnabled = true;
-    std::mutex g_stateMutex;
+    constexpr wchar_t kTargetExe[] = L"CRC.exe";
+    constexpr SIZE_T kChunkSize = 1u << 20;
 
-    struct ReadResponse
+    struct Candidate
     {
-        int readValue;
-        int originalValue;
-        int shadowEnabled;
+        std::uintptr_t address;
+        std::int32_t value;
     };
 
-    std::wstring MakePipeName(DWORD pid)
+    DWORD FindTargetPid()
     {
-        return L"\\\\.\\pipe\\HookTargetDualView-" + std::to_wstring(pid);
-    }
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snapshot == INVALID_HANDLE_VALUE)
+            return 0;
 
-    int ReadHpForCooperativeConsumer()
-    {
-        std::lock_guard<std::mutex> lock(g_stateMutex);
-        return g_shadowEnabled ? g_shadowHp : g_originalHp;
-    }
-
-    void RunPipeServer(DWORD pid)
-    {
-        const std::wstring pipeName = MakePipeName(pid);
-        for (;;)
+        PROCESSENTRY32W entry{};
+        entry.dwSize = sizeof(entry);
+        DWORD pid = 0;
+        if (Process32FirstW(snapshot, &entry))
         {
-            HANDLE pipe = CreateNamedPipeW(
-                pipeName.c_str(),
-                PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                PIPE_UNLIMITED_INSTANCES,
-                sizeof(ReadResponse),
-                64,
-                0,
-                nullptr);
-
-            if (pipe == INVALID_HANDLE_VALUE)
-                return;
-
-            const BOOL connected = ConnectNamedPipe(pipe, nullptr)
-                ? TRUE : (GetLastError() == ERROR_PIPE_CONNECTED);
-            if (connected)
+            do
             {
-                char request[32] = {};
-                DWORD bytesRead = 0;
-                if (ReadFile(pipe, request, sizeof(request) - 1, &bytesRead, nullptr)
-                    && bytesRead >= 4 && std::string(request, bytesRead).find("READ") == 0)
+                if (_wcsicmp(entry.szExeFile, kTargetExe) == 0)
                 {
-                    ReadResponse response{};
+                    pid = entry.th32ProcessID;
+                    break;
+                }
+            } while (Process32NextW(snapshot, &entry));
+        }
+        CloseHandle(snapshot);
+        return pid;
+    }
+
+    bool IsReadable(DWORD protect)
+    {
+        if (protect & (PAGE_GUARD | PAGE_NOACCESS))
+            return false;
+        const DWORD base = protect & 0xFF;
+        return base == PAGE_READONLY || base == PAGE_READWRITE ||
+               base == PAGE_WRITECOPY || base == PAGE_EXECUTE_READ ||
+               base == PAGE_EXECUTE_READWRITE || base == PAGE_EXECUTE_WRITECOPY;
+    }
+
+    std::vector<Candidate> ScanInt32(HANDLE process, std::int32_t wanted)
+    {
+        std::vector<Candidate> found;
+        SYSTEM_INFO si{};
+        GetSystemInfo(&si);
+        std::uintptr_t address = reinterpret_cast<std::uintptr_t>(si.lpMinimumApplicationAddress);
+        const std::uintptr_t maximum = reinterpret_cast<std::uintptr_t>(si.lpMaximumApplicationAddress);
+
+        while (address < maximum)
+        {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (!VirtualQueryEx(process, reinterpret_cast<LPCVOID>(address), &mbi, sizeof(mbi)))
+                break;
+
+            const auto regionBase = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
+            const auto regionEnd = regionBase + mbi.RegionSize;
+            if (mbi.State == MEM_COMMIT && IsReadable(mbi.Protect))
+            {
+                for (std::uintptr_t cursor = regionBase; cursor < regionEnd; )
+                {
+                    const SIZE_T request = static_cast<SIZE_T>(
+                        (regionEnd - cursor) < kChunkSize ? (regionEnd - cursor) : kChunkSize);
+                    std::vector<std::uint8_t> buffer(request);
+                    SIZE_T bytesRead = 0;
+                    if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(cursor),
+                                          buffer.data(), request, &bytesRead) && bytesRead >= sizeof(std::int32_t))
                     {
-                        std::lock_guard<std::mutex> lock(g_stateMutex);
-                        response.originalValue = g_originalHp;
-                        response.shadowEnabled = g_shadowEnabled ? 1 : 0;
-                        response.readValue = g_shadowEnabled ? g_shadowHp : g_originalHp;
+                        for (SIZE_T offset = 0; offset + sizeof(std::int32_t) <= bytesRead; offset += alignof(std::int32_t))
+                        {
+                            std::int32_t value = 0;
+                            memcpy(&value, buffer.data() + offset, sizeof(value));
+                            if (value == wanted)
+                                found.push_back({ cursor + offset, value });
+                        }
                     }
-                    DWORD bytesWritten = 0;
-                    WriteFile(pipe, &response, sizeof(response), &bytesWritten, nullptr);
+                    if (request == 0)
+                        break;
+                    cursor += request;
                 }
             }
-            FlushFileBuffers(pipe);
-            DisconnectNamedPipe(pipe);
-            CloseHandle(pipe);
+            if (regionEnd <= address)
+                break;
+            address = regionEnd;
         }
+        return found;
     }
 
-    int RunConsumer(DWORD serverPid)
+    bool WriteInt32(HANDLE process, std::uintptr_t address, std::int32_t value)
     {
-        const std::wstring pipeName = MakePipeName(serverPid);
-        HANDLE pipe = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE,
-                                  0, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (pipe == INVALID_HANDLE_VALUE)
-        {
-            std::cerr << "Connect to HookTarget failed. Win32=" << GetLastError() << "\n";
-            return 2;
-        }
-
-        const char request[] = "READ";
-        DWORD bytesWritten = 0;
-        if (!WriteFile(pipe, request, sizeof(request) - 1, &bytesWritten, nullptr))
-        {
-            std::cerr << "Send request failed. Win32=" << GetLastError() << "\n";
-            CloseHandle(pipe);
-            return 3;
-        }
-
-        ReadResponse response{};
-        DWORD bytesRead = 0;
-        const BOOL ok = ReadFile(pipe, &response, sizeof(response), &bytesRead, nullptr);
-        CloseHandle(pipe);
-        if (!ok || bytesRead != sizeof(response))
-        {
-            std::cerr << "Read response failed or incomplete. Win32=" << GetLastError() << "\n";
-            return 4;
-        }
-
-        std::cout << "Cross-process cooperative read PASS\n"
-                  << "Server PID       : " << serverPid << "\n"
-                  << "Consumer PID     : " << GetCurrentProcessId() << "\n"
-                  << "Consumer Read HP : " << response.readValue << "\n"
-                  << "Original HP      : " << response.originalValue << "\n"
-                  << "Read view        : " << (response.shadowEnabled ? "Shadow" : "Original") << "\n";
-        return 0;
+        SIZE_T written = 0;
+        return WriteProcessMemory(process, reinterpret_cast<LPVOID>(address),
+                                  &value, sizeof(value), &written) && written == sizeof(value);
     }
 }
 
-int main(int argc, char** argv)
+int main()
 {
-    if (argc == 3 && std::string(argv[1]) == "--consumer")
+    std::cout << "=== HookTarget - CRC.exe Memory Scanner ===\n"
+              << "Target is intentionally restricted to CRC.exe.\n";
+
+    const DWORD pid = FindTargetPid();
+    if (!pid)
     {
-        try
-        {
-            return RunConsumer(static_cast<DWORD>(std::stoul(argv[2])));
-        }
-        catch (...)
-        {
-            std::cerr << "Invalid server PID.\n";
-            return 1;
-        }
+        std::cout << "CRC.exe not found. Start CRC.exe first.\n";
+        return 1;
     }
 
-    const DWORD processId = GetCurrentProcessId();
-    std::thread pipeServer(RunPipeServer, processId);
-    pipeServer.detach();
-
-    std::cout << "=== HookTarget Cooperative Dual-View Demo ===\n";
-    std::cout << "PID              : " << processId << "\n";
-    std::cout << "Original HP addr : 0x" << std::hex
-              << reinterpret_cast<std::uintptr_t>(&g_originalHp) << std::dec << "\n";
-    std::cout << "Original HP      : " << g_originalHp << "\n";
-    std::cout << "Shadow HP        : " << g_shadowHp << "\n";
-    std::cout << "Read redirection : ON (cooperative reader)\n";
-    std::cout << "Named pipe       : " << "\\\\.\\pipe\\HookTargetDualView-" << processId << "\n";
-    std::cout << "--------------------------------------------\n";
-
-    for (;;)
+    HANDLE process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ |
+                                 PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, pid);
+    if (!process)
     {
-        std::cout << "\n1. Read through cooperative reader (main thread)\n"
-                  << "2. Set Shadow HP\n"
-                  << "3. Read original HP directly\n"
-                  << "4. Toggle cooperative redirection\n"
-                  << "5. Read through cooperative reader (new native worker thread)\n"
-                  << "6. Show command for separate Consumer process\n"
-                  << "0. Exit\n"
-                  << "Select: ";
-
-        std::string line;
-        if (!std::getline(std::cin, line))
-            break;
-
-        try
-        {
-            const int choice = std::stoi(line);
-            switch (choice)
-            {
-            case 1:
-                std::cout << "Main-thread Consumer Read HP : " << ReadHpForCooperativeConsumer()
-                          << "\nOriginal HP                  : " << g_originalHp << "\n";
-                break;
-
-            case 2:
-            {
-                std::cout << "New Shadow HP: ";
-                std::string valueLine;
-                if (!std::getline(std::cin, valueLine))
-                    return 0;
-                const int newValue = std::stoi(valueLine);
-                {
-                    std::lock_guard<std::mutex> lock(g_stateMutex);
-                    g_shadowHp = newValue;
-                }
-                std::cout << "Shadow updated    : " << g_shadowHp
-                          << "\nOriginal unchanged: " << g_originalHp << "\n";
-                break;
-            }
-
-            case 3:
-                std::cout << "Original HP      : " << g_originalHp << "\n";
-                break;
-
-            case 4:
-            {
-                bool enabled = false;
-                {
-                    std::lock_guard<std::mutex> lock(g_stateMutex);
-                    g_shadowEnabled = !g_shadowEnabled;
-                    enabled = g_shadowEnabled;
-                }
-                std::cout << "Read redirection : " << (enabled ? "ON" : "OFF") << "\n"
-                          << "Main-thread Read : " << ReadHpForCooperativeConsumer()
-                          << "\nOriginal HP      : " << g_originalHp << "\n";
-                break;
-            }
-
-            case 5:
-            {
-                int workerRead = 0;
-                DWORD workerTid = 0;
-                std::thread worker([&]()
-                {
-                    workerTid = GetCurrentThreadId();
-                    workerRead = ReadHpForCooperativeConsumer();
-                });
-                worker.join();
-
-                std::cout << "Worker-thread read PASS\n"
-                          << "Worker TID       : " << workerTid << "\n"
-                          << "Worker Read HP   : " << workerRead << "\n"
-                          << "Original HP      : " << g_originalHp << "\n"
-                          << "Read view        : "
-                          << (g_shadowEnabled ? "Shadow" : "Original") << "\n";
-                break;
-            }
-
-            case 6:
-                std::cout << "Open a second terminal and run:\n"
-                          << "HookTarget.exe --consumer " << processId << "\n";
-                break;
-
-            case 0:
-                return 0;
-
-            default:
-                std::cout << "Unknown selection.\n";
-                break;
-            }
-        }
-        catch (...)
-        {
-            std::cout << "Invalid input. Please enter a number.\n";
-        }
+        std::cout << "OpenProcess failed. Win32=" << GetLastError() << "\n";
+        return 2;
     }
-    return 0;
+
+    std::cout << "Attached CRC.exe PID: " << pid << "\n"
+              << "Enter the exact current HP value to scan (initial value: 1000): ";
+    std::int32_t searchValue = 0;
+    if (!(std::cin >> searchValue))
+    {
+        CloseHandle(process);
+        return 3;
+    }
+
+    std::cout << "Scanning committed readable memory...\n";
+    const auto candidates = ScanInt32(process, searchValue);
+    std::cout << "Scan complete. Matches: " << candidates.size() << "\n";
+    if (candidates.empty())
+    {
+        CloseHandle(process);
+        return 4;
+    }
+
+    const std::size_t displayCount = candidates.size() < 64 ? candidates.size() : 64;
+    for (std::size_t i = 0; i < displayCount; ++i)
+        std::cout << "[" << i << "] 0x" << std::hex << candidates[i].address
+                  << std::dec << " = " << candidates[i].value << "\n";
+    if (candidates.size() > displayCount)
+        std::cout << "(Showing first 64 matches; total " << candidates.size() << ")\n";
+
+    std::cout << "Select match index: ";
+    std::size_t index = 0;
+    if (!(std::cin >> index) || index >= displayCount)
+    {
+        std::cout << "Invalid index.\n";
+        CloseHandle(process);
+        return 5;
+    }
+
+    std::cout << "Replacement HP value: ";
+    std::int32_t replacement = 0;
+    if (!(std::cin >> replacement))
+    {
+        CloseHandle(process);
+        return 6;
+    }
+
+    const auto selected = candidates[index];
+    if (!WriteInt32(process, selected.address, replacement))
+    {
+        std::cout << "WriteProcessMemory failed. Win32=" << GetLastError() << "\n";
+        CloseHandle(process);
+        return 7;
+    }
+
+    std::int32_t verify = 0;
+    SIZE_T bytesRead = 0;
+    const bool readBack = ReadProcessMemory(process, reinterpret_cast<LPCVOID>(selected.address),
+                                            &verify, sizeof(verify), &bytesRead) &&
+                          bytesRead == sizeof(verify);
+    std::cout << (readBack && verify == replacement ? "WRITE PASS" : "WRITE VERIFY FAILED") << "\n"
+              << "PID       : " << pid << "\n"
+              << "HP address: 0x" << std::hex << selected.address << std::dec << "\n"
+              << "Old value : " << selected.value << "\n"
+              << "New value : " << replacement << "\n"
+              << "Read-back : " << (readBack ? std::to_string(verify) : "unavailable") << "\n";
+
+    CloseHandle(process);
+    return readBack && verify == replacement ? 0 : 8;
 }
