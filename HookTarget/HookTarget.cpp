@@ -1,23 +1,96 @@
-#include <iostream>
 #include <Windows.h>
+#include <cstdint>
+#include <iostream>
+#include <string>
 
-// 加上 __declspec(noinline) 防止編譯器把這個小函式直接優化消失
-__declspec(noinline) int TakeDamage(int currentHp, int damage) {
-    return currentHp - damage;
+// Cooperative read-view demo:
+// originalHp remains the backing value. The explicit consumer read boundary
+// returns shadowHp while redirection is enabled. This is not a process-wide
+// hook or transparent interception of arbitrary Windows threads/processes.
+__declspec(noinline)
+int ReadHpForCooperativeConsumer(const volatile int* originalHp,
+                                 const volatile int* shadowHp,
+                                 bool shadowEnabled)
+{
+    return shadowEnabled ? *shadowHp : *originalHp;
 }
 
-int main() {
-    int hp = 100;
+int main()
+{
+    volatile int originalHp = 100;
+    volatile int shadowHp = 999;
+    bool shadowEnabled = true;
 
-    // 印出 TakeDamage 在記憶體中的實際位址，方便等一下用 x64dbg 尋找
-    std::cout << "TakeDamage 函式位址: 0x" << std::hex << (void*)TakeDamage << std::dec << "\n";
-    std::cout << "----------------------------------------\n";
+    std::cout << "=== HookTarget Cooperative Dual-View Demo ===\n";
+    std::cout << "PID              : " << GetCurrentProcessId() << "\n";
+    std::cout << "Original HP addr : 0x" << std::hex
+              << reinterpret_cast<std::uintptr_t>(&originalHp) << std::dec << "\n";
+    std::cout << "Original HP      : " << originalHp << "\n";
+    std::cout << "Shadow HP        : " << shadowHp << "\n";
+    std::cout << "Read redirection : ON (cooperative reader)\n";
+    std::cout << "--------------------------------------------\n";
 
-    while (true) {
-        std::cout << "目前血量: " << hp << " (按 Enter 鍵受到 10 點傷害)\n";
-        std::cin.get();
-        hp = TakeDamage(hp, 10);
+    for (;;)
+    {
+        std::cout << "\n1. Read through cooperative reader\n"
+                  << "2. Set Shadow HP\n"
+                  << "3. Read original HP directly\n"
+                  << "4. Toggle cooperative redirection\n"
+                  << "0. Exit\n"
+                  << "Select: ";
+
+        std::string line;
+        if (!std::getline(std::cin, line))
+            break;
+
+        try
+        {
+            const int choice = std::stoi(line);
+            switch (choice)
+            {
+            case 1:
+                std::cout << "Consumer Read HP : "
+                          << ReadHpForCooperativeConsumer(&originalHp, &shadowHp, shadowEnabled)
+                          << "\nOriginal HP      : " << originalHp << "\n";
+                break;
+
+            case 2:
+            {
+                std::cout << "New Shadow HP: ";
+                std::string valueLine;
+                if (!std::getline(std::cin, valueLine))
+                    return 0;
+                shadowHp = std::stoi(valueLine);
+                std::cout << "Shadow updated    : " << shadowHp
+                          << "\nOriginal unchanged: " << originalHp << "\n";
+                break;
+            }
+
+            case 3:
+                std::cout << "Original HP      : " << originalHp << "\n";
+                break;
+
+            case 4:
+                shadowEnabled = !shadowEnabled;
+                std::cout << "Read redirection : "
+                          << (shadowEnabled ? "ON" : "OFF") << "\n"
+                          << "Consumer Read HP : "
+                          << ReadHpForCooperativeConsumer(&originalHp, &shadowHp, shadowEnabled)
+                          << "\nOriginal HP      : " << originalHp << "\n";
+                break;
+
+            case 0:
+                return 0;
+
+            default:
+                std::cout << "Unknown selection.\n";
+                break;
+            }
+        }
+        catch (...)
+        {
+            std::cout << "Invalid input. Please enter a number.\n";
+        }
     }
-
     return 0;
 }
